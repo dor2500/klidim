@@ -1,4 +1,4 @@
-// Offline MP3/WAV/OGG/M4A -> MIDI converter using Web Audio decoding + a 61-note Goertzel pitch bank.
+// Offline MP3/WAV/OGG/M4A -> MIDI converter using Web Audio decoding + a 61-note dual-resolution Goertzel pitch bank.
 import { makeSong, type Note, type Song } from './music'
 
 const MIDI_LO = 36 // C2
@@ -21,17 +21,22 @@ function toMono(buf: AudioBuffer): Float32Array {
   return out
 }
 
-/** Goertzel magnitude for a target frequency over a Hann-windowed frame. */
-function goertzelMag(samples: Float32Array, start: number, win: number, coeff: number): number {
+function makeHannWindow(win: number): Float32Array {
+  const w = new Float32Array(win)
+  for (let i = 0; i < win; i++) {
+    w[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (win - 1)))
+  }
+  return w
+}
+
+/** Goertzel magnitude for a target frequency using a precomputed Hann window. */
+function goertzelMag(samples: Float32Array, start: number, hann: Float32Array, coeff: number): number {
   let s0 = 0
   let s1 = 0
   let s2 = 0
-  const end = start + win
-  for (let i = start; i < end; i++) {
-    // Hann window
-    const n = i - start
-    const w = 0.5 * (1 - Math.cos((2 * Math.PI * n) / (win - 1)))
-    s0 = samples[i] * w + coeff * s1 - s2
+  const win = hann.length
+  for (let n = 0; n < win; n++) {
+    s0 = samples[start + n] * hann[n] + coeff * s1 - s2
     s2 = s1
     s1 = s0
   }
@@ -53,8 +58,11 @@ export async function songFromAudio(name: string, data: ArrayBuffer): Promise<So
   const mono = toMono(audio)
   // Cap analysis at 4 minutes so huge files stay snappy
   const maxSamples = Math.min(mono.length, sr * 240)
-  const win = 2048
+  const winHi = 2048
+  const winLo = 4096 // better semitone resolution below C4
   const hop = Math.round(sr * 0.045) // ~45ms per frame
+  const hannHi = makeHannWindow(winHi)
+  const hannLo = makeHannWindow(winLo)
 
   // Precompute Goertzel coefficients for MIDI 36..96
   const coeffs = new Float32Array(COUNT)
@@ -67,10 +75,14 @@ export async function songFromAudio(name: string, data: ArrayBuffer): Promise<So
   const frames: { time: number; rms: number; active: number[] }[] = []
   const mags = new Float32Array(COUNT)
 
-  for (let pos = 0; pos + win <= maxSamples; pos += hop) {
+  let frameIdx = 0
+  for (let pos = 0; pos + winHi <= maxSamples; pos += hop) {
+    // Yield periodically so the UI remains responsive on long audio files
+    if (++frameIdx % 25 === 0) await new Promise<void>((r) => setTimeout(r, 0))
+
     let sumSq = 0
-    for (let i = pos; i < pos + win; i++) sumSq += mono[i] * mono[i]
-    const rms = Math.sqrt(sumSq / win)
+    for (let i = pos; i < pos + winHi; i++) sumSq += mono[i] * mono[i]
+    const rms = Math.sqrt(sumSq / winHi)
     const time = pos / sr
 
     if (rms < 0.012) {
@@ -78,9 +90,12 @@ export async function songFromAudio(name: string, data: ArrayBuffer): Promise<So
       continue
     }
 
+    const canUseLo = pos + winLo <= maxSamples
     let maxMag = 0
     for (let i = 0; i < COUNT; i++) {
-      const m = goertzelMag(mono, pos, win, coeffs[i])
+      const midi = MIDI_LO + i
+      const hann = midi < 60 && canUseLo ? hannLo : hannHi
+      const m = goertzelMag(mono, pos, hann, coeffs[i])
       mags[i] = m
       if (m > maxMag) maxMag = m
     }

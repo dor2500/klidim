@@ -40,6 +40,22 @@ export type TeachEvent =
 
 export type LessonStats = { notes: number; wrong: number; accuracy: number; seconds: number; bestStreak: number }
 
+export type HitRating = 'perfect' | 'good' | 'ok' | 'miss'
+export type ArcadeStats = {
+  score: number
+  combo: number
+  bestCombo: number
+  multiplier: number
+  perfect: number
+  good: number
+  ok: number
+  miss: number
+  accuracy: number
+}
+export type ArcadeEvent =
+  | { type: 'judge'; midi: number; rating: HitRating; points: number; stats: ArcadeStats }
+  | { type: 'done'; stats: ArcadeStats }
+
 type Group = { time: number; notes: number[] }
 
 class Engine {
@@ -128,6 +144,13 @@ class Engine {
   private streak = 0
   private stats = { hit: 0, wrong: 0, best: 0, start: 0 }
   onTeach: ((e: TeachEvent) => void) | null = null
+
+  // arcade (continuous rhythm scoring mode)
+  arcade = false
+  private arcadeTargets: { midi: number; time: number; judged: boolean }[] = []
+  private arcadeNextMiss = 0
+  private arcadeState = { score: 0, combo: 0, bestCombo: 0, perfect: 0, good: 0, ok: 0, miss: 0 }
+  onArcade: ((e: ArcadeEvent) => void) | null = null
 
   // recording
   recording = false
@@ -330,6 +353,7 @@ class Engine {
       for (const x of valid) this.triggerSingleOn(x, velocity * 0.72)
     }
     if (this.learn && this.playing) this.checkInput(m)
+    if (this.arcade && this.playing) this.checkArcadeInput(m)
   }
 
   private triggerSingleOn(m: number, velocity: number): void {
@@ -598,6 +622,7 @@ class Engine {
     this.offset = 0
     this.next = 0
     this.setLearn(false)
+    this.setArcade(false)
   }
 
   /** Current position in song seconds (holds still while the teacher waits). */
@@ -618,6 +643,7 @@ class Engine {
     this.waiting = false
     this.seekIndex(this.offset)
     if (this.learn && this.offset === 0) this.stats = { hit: 0, wrong: 0, best: 0, start: wall() }
+    if (this.arcade && this.offset === 0) this.resetArcadeRun()
     this.timer = window.setInterval(() => this.schedule(), 20)
     this.schedule()
   }
@@ -667,6 +693,13 @@ class Engine {
     while (g < this.groups.length && this.groups[g].time < t - 0.001) g++
     this.gi = g
     this.hits.clear()
+    let a = 0
+    for (let k = 0; k < this.arcadeTargets.length; k++) {
+      const passed = this.arcadeTargets[k].time < t - 0.34 * this.speed
+      this.arcadeTargets[k].judged = passed
+      if (passed) a = k + 1
+    }
+    this.arcadeNextMiss = a
   }
 
   private schedule(): void {
@@ -688,12 +721,28 @@ class Engine {
     while (this.next < song.notes.length && song.notes[this.next].time < limit) {
       const n = song.notes[this.next++]
       if (this.muted.has(n.track)) continue
-      if (this.learn && this.practice.has(n.track)) continue // the user plays these
+      if ((this.learn || this.arcade) && this.practice.has(n.track)) continue // the user plays these
       let at = this.anchor + (n.time - this.offset) / this.speed
       if (this.waiting) at = now
       if (at < now - 0.05) continue
       at = Math.max(at, now)
       this.voice.triggerAttackRelease(this.pitch(n.midi) as never, n.duration / this.speed, at, n.velocity)
+    }
+
+    // arcade: detect missed notes that passed the hit window
+    if (this.arcade) {
+      const missLimit = t - 0.34 * this.speed
+      while (this.arcadeNextMiss < this.arcadeTargets.length) {
+        const target = this.arcadeTargets[this.arcadeNextMiss]
+        if (target.time >= missLimit) break
+        this.arcadeNextMiss++
+        if (!target.judged) {
+          target.judged = true
+          this.arcadeState.miss++
+          this.arcadeState.combo = 0
+          this.onArcade?.({ type: 'judge', midi: target.midi, rating: 'miss', points: 0, stats: this.arcadeStats() })
+        }
+      }
     }
 
     if (this.loop && !this.learn && this.loopA !== null && this.loopB !== null && this.loopB > this.loopA + 0.2 && this.time >= this.loopB) {
@@ -707,8 +756,10 @@ class Engine {
         return
       }
       const wasLearn = this.learn
+      const wasArcade = this.arcade
       this.stop()
       if (wasLearn) this.onTeach?.({ type: 'done', stats: this.lessonStats() })
+      if (wasArcade) this.onArcade?.({ type: 'done', stats: this.arcadeStats() })
       this.onSongEnd?.()
     }
   }
@@ -777,6 +828,87 @@ class Engine {
       accuracy: hit + wrong ? Math.round((hit / (hit + wrong)) * 100) : 100,
       seconds: Math.round(wall() - start),
       bestStreak: best
+    }
+  }
+
+  // ---------------- arcade (rhythm mode) ----------------
+  setArcade(on: boolean, tracks: number[] = []): void {
+    this.arcade = on
+    if (on) {
+      this.learn = false
+      this.waiting = false
+      this.practice = new Set(tracks)
+      this.arcadeTargets = this.song
+        ? this.song.notes.filter((n) => this.practice.has(n.track)).map((n) => ({ midi: n.midi, time: n.time, judged: false }))
+        : []
+      this.resetArcadeRun()
+    } else {
+      this.arcadeTargets = []
+      if (!this.learn) this.practice = new Set()
+    }
+    this.seekIndex(this.offset)
+  }
+
+  private resetArcadeRun(): void {
+    this.arcadeState = { score: 0, combo: 0, bestCombo: 0, perfect: 0, good: 0, ok: 0, miss: 0 }
+    this.arcadeNextMiss = 0
+    for (const t of this.arcadeTargets) t.judged = false
+  }
+
+  private arcadeMultiplier(combo: number): number {
+    return combo >= 24 ? 4 : combo >= 16 ? 3 : combo >= 8 ? 2 : 1
+  }
+
+  arcadeStats(): ArcadeStats {
+    const { score, combo, bestCombo, perfect, good, ok, miss } = this.arcadeState
+    const total = perfect + good + ok + miss
+    const weighted = perfect + good * 0.75 + ok * 0.45
+    return {
+      score,
+      combo,
+      bestCombo,
+      multiplier: this.arcadeMultiplier(combo),
+      perfect,
+      good,
+      ok,
+      miss,
+      accuracy: total ? Math.round((weighted / total) * 100) : 100
+    }
+  }
+
+  private checkArcadeInput(m: number): void {
+    const t = this.time
+    const windowSec = 0.34 * this.speed
+    let bestIdx = -1
+    let bestDelta = Infinity
+
+    for (let i = this.arcadeNextMiss; i < this.arcadeTargets.length; i++) {
+      const target = this.arcadeTargets[i]
+      if (target.time > t + windowSec) break
+      if (target.judged || target.midi !== m) continue
+      const delta = Math.abs(target.time - t)
+      if (delta <= windowSec && delta < bestDelta) {
+        bestDelta = delta
+        bestIdx = i
+      }
+    }
+
+    if (bestIdx >= 0) {
+      this.arcadeTargets[bestIdx].judged = true
+      const norm = bestDelta / this.speed
+      const rating: HitRating = norm <= 0.11 ? 'perfect' : norm <= 0.22 ? 'good' : 'ok'
+      this.arcadeState.combo++
+      this.arcadeState.bestCombo = Math.max(this.arcadeState.bestCombo, this.arcadeState.combo)
+      this.arcadeState[rating]++
+      const mult = this.arcadeMultiplier(this.arcadeState.combo)
+      const base = rating === 'perfect' ? 100 : rating === 'good' ? 60 : 25
+      const points = base * mult
+      this.arcadeState.score += points
+      this.onArcade?.({ type: 'judge', midi: m, rating, points, stats: this.arcadeStats() })
+    } else {
+      this.arcadeState.miss++
+      this.arcadeState.combo = 0
+      this.onArcade?.({ type: 'judge', midi: m, rating: 'miss', points: 0, stats: this.arcadeStats() })
     }
   }
 }

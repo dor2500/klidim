@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useRef } from 'react'
-import { engine } from './engine'
+import { engine, type HitRating } from './engine'
 import { codeLabel, isBlack, noteName, pianoLayout, shortNoteName } from './music'
 
 export const TRACK_COLORS = ['#f59e0b', '#38bdf8', '#34d399', '#fb7185', '#a78bfa', '#fb923c']
 const LIVE_COLOR = '#fbbf24'
 
 export type VisualMode = 'classic' | 'galaxy' | 'mirror'
+export type JudgePopup = { midi: number; rating: HitRating; points: number; seq: number }
 
 type Trail = { midi: number; start: number; end: number | null }
 type Spark = { x: number; y: number; vx: number; vy: number; life: number; color: string }
 type Ripple = { x: number; y: number; r: number; maxR: number; life: number; color: string }
 type Star = { x: number; y: number; r: number; speed: number; alpha: number }
+type FloatText = { x: number; y: number; text: string; color: string; life: number }
 
 type Props = {
   lo: number
@@ -22,6 +24,7 @@ type Props = {
   visualMode?: VisualMode
   scaleNotes?: Set<number>
   scaleRoot?: number
+  arcadeJudge?: JudgePopup | null
   onPlayNote?: () => void
 }
 
@@ -35,6 +38,7 @@ export function Stage({
   visualMode = 'classic',
   scaleNotes,
   scaleRoot,
+  arcadeJudge,
   onPlayNote
 }: Props): React.JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -42,6 +46,7 @@ export function Stage({
   const trails = useRef<Trail[]>([])
   const sparks = useRef<Spark[]>([])
   const ripples = useRef<Ripple[]>([])
+  const floats = useRef<FloatText[]>([])
   const stars = useRef<Star[]>(
     Array.from({ length: 55 }, () => ({
       x: Math.random(),
@@ -107,6 +112,35 @@ export function Stage({
       }),
     [keyAt, visualMode, whites]
   )
+
+  // arcade hit judgment popups
+  useEffect(() => {
+    if (!arcadeJudge) return
+    const cv = canvasRef.current
+    const k = keyAt.get(arcadeJudge.midi)
+    if (!cv || !k) return
+    const unit = cv.clientWidth / whites
+    const cx = (k.x + k.w / 2) * unit
+    const cy = cv.clientHeight - 28
+    const labelMap: Record<HitRating, { text: string; color: string }> = {
+      perfect: { text: `מושלם! +${arcadeJudge.points}`, color: '#fbbf24' },
+      good: { text: `טוב! +${arcadeJudge.points}`, color: '#38bdf8' },
+      ok: { text: `כמעט +${arcadeJudge.points}`, color: '#34d399' },
+      miss: { text: 'פספוס', color: '#fb7185' }
+    }
+    const cfg = labelMap[arcadeJudge.rating]
+    floats.current.push({ x: cx, y: cy, text: cfg.text, color: cfg.color, life: 1 })
+    if (arcadeJudge.rating === 'perfect' || arcadeJudge.rating === 'good') {
+      ripples.current.push({
+        x: cx,
+        y: cv.clientHeight - 10,
+        r: 6,
+        maxR: arcadeJudge.rating === 'perfect' ? 88 : 60,
+        life: 1,
+        color: cfg.color
+      })
+    }
+  }, [arcadeJudge, keyAt, whites])
 
   // draw loop
   useEffect(() => {
@@ -189,7 +223,7 @@ export function Stage({
           const yTop = yBottom - n.duration * pps
           const held = engine.waiting && n.time >= t - 0.001
           const active = engine.playing && !held && n.time <= t && t < n.time + n.duration
-          const mine = engine.learn && engine.practice.has(n.track)
+          const mine = (engine.learn || engine.arcade) && engine.practice.has(n.track)
           if (active && !muted && !mine) songKeys.set(n.midi, n.track)
 
           const x = k.x * unit + 1.5
@@ -280,6 +314,22 @@ export function Stage({
         ctx.beginPath()
         ctx.arc(s.x, s.y, 2.2 * s.life + 0.6, 0, Math.PI * 2)
         ctx.fill()
+      }
+      ctx.globalAlpha = 1
+
+      // floating arcade hit judgments
+      floats.current = floats.current.filter((f) => f.life > 0.03)
+      for (const f of floats.current) {
+        f.y -= dt * 44
+        f.life -= dt * 1.45
+        ctx.globalAlpha = Math.min(1, Math.max(0, f.life * 1.3))
+        ctx.font = '800 13px "Rubik Variable", sans-serif'
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.55)'
+        ctx.fillText(f.text, f.x + 1, f.y + 1)
+        ctx.fillStyle = f.color
+        ctx.fillText(f.text, f.x, f.y)
       }
       ctx.globalAlpha = 1
 

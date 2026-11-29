@@ -159,11 +159,71 @@ export function minuetInG(): Song {
   return makeSong('מינואט בסול – באך', [...rh, ...lh])
 }
 
+export function canonInD(): Song {
+  const b = 0.44
+  const rh = seq(
+    `F#5:2 E5:2 D5:2 C#5:2 B4:2 A4:2 B4:2 C#5:2
+     D5:2 C#5:2 B4:2 A4:2 G4:2 F#4:2 G4:2 E4:2
+     D4 F#4 A4 G4 F#4 D4 F#4 E4 D4 B3 D4 A4 G4 B4 A4 G4
+     F#4 D4 E4 C#5 D5 F#5 A5 A4 B4 G4 A4 F#4 D4 D5 D5:1.5 C#5:0.5 D5:4`,
+    b,
+    0,
+    0,
+    0.78
+  )
+  const lh = seq(
+    `D3+A3:2 A2+E3:2 B2+F#3:2 F#2+C#3:2 G2+D3:2 D2+A2:2 G2+D3:2 A2+E3:2
+     D3+A3:2 A2+E3:2 B2+F#3:2 F#2+C#3:2 G2+D3:2 D2+A2:2 G2+D3:2 A2+E3:2
+     D3+A3:2 A2+E3:2 B2+F#3:2 F#2+C#3:2 G2+D3:2 D2+A2:2 G2+D3:2 A2+E3:2
+     D3+A3:2 A2+E3:2 B2+F#3:2 F#2+C#3:2 G2+D3:2 D2+A2:2 A2+E3:2 D3+F#3+A3:4`,
+    b,
+    1,
+    0,
+    0.48
+  )
+  return makeSong('קנון ברה – פכלבל', [...rh, ...lh])
+}
+
+export function havaNagila(): Song {
+  const b = 0.42
+  const rh = seq(
+    `E4:2 E4:1 G#4:1 F4:0.5 E4:0.5 G#4:2
+     G#4:2 G#4:1 B4:1 A4:0.5 G#4:0.5 F4:2
+     F4:2 F4:1 A4:1 G#4:0.5 F4:0.5 E4:2
+     G#4:0.5 F4:0.5 E4:0.5 F4:0.5 E4:4
+     G#4:1 G#4:1 F4:1 G#4:1 A4:1 A4:1 G#4:1 A4:1
+     B4:1 B4:1 A4:1 G#4:1 F4:1 G#4:1 E4:2
+     E5:2 D5:1 C5:1 B4:1 A4:1 G#4:2
+     G#4:0.5 F4:0.5 E4:0.5 F4:0.5 E4:4`,
+    b,
+    0,
+    0,
+    0.8
+  )
+  const lh = seq(
+    `E3+G#3:2 E3+B3:2 E3+G#3:2 E3+B3:2
+     E3+G#3:2 E3+B3:2 F3+A3:2 F3+C4:2
+     F3+A3:2 F3+C4:2 E3+G#3:2 E3+B3:2
+     E3+G#3:2 F3+A3:2 E3+G#3:4
+     E3+G#3:2 F3+A3:2 A2+E3:2 F3+A3:2
+     E3+G#3:2 F3+A3:2 F3+A3:2 E3+G#3:2
+     A2+E3:2 F3+A3:2 E3+G#3:2 E3+B3:2
+     E3+G#3:2 F3+A3:2 E2+E3:4`,
+    b,
+    1,
+    0,
+    0.5
+  )
+  return makeSong('הבה נגילה', [...rh, ...lh])
+}
+
 export const BUILTIN: { id: string; make: () => Song }[] = [
   { id: 'yonatan', make: yonatan },
   { id: 'twinkle', make: twinkle },
   { id: 'hatikvah', make: hatikvah },
+  { id: 'hava', make: havaNagila },
   { id: 'ode', make: odeToJoy },
   { id: 'minuet', make: minuetInG },
+  { id: 'canon', make: canonInD },
   { id: 'elise', make: furElise }
 ]

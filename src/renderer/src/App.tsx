@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { engine, type ArpMode, type Effects, type GrooveId, type HarmonizeMode, type LessonStats, type TeachEvent } from './engine'
+import {
+  engine,
+  type ArcadeEvent,
+  type ArcadeStats,
+  type ArpMode,
+  type Effects,
+  type GrooveId,
+  type HarmonizeMode,
+  type LessonStats,
+  type TeachEvent
+} from './engine'
 import { INSTRUMENTS, type InstrumentId } from './instruments'
 import { LESSONS, loadProgress, saveStars, starsFor, type Lesson } from './lessons'
 import { connectMidiInputs, pickMidi, saveSong, songFromMidi } from './midi'
@@ -20,7 +30,7 @@ import {
   type Song
 } from './music'
 import { BUILTIN } from './songs'
-import { Stage, TRACK_COLORS, type VisualMode } from './Stage'
+import { Stage, TRACK_COLORS, type JudgePopup, type VisualMode } from './Stage'
 import { Icon } from './icons'
 import { AI_STYLES, composeAiSong, generateAiReply, type AiLevel, type AiStyle } from './ai'
 import { HarmonicWheel } from './HarmonicWheel'
@@ -230,8 +240,49 @@ export function App(): React.JSX.Element {
   const [customSample, setCustomSample] = useState<string | null>(null)
   const [micRec, setMicRec] = useState(false)
   const micRecorder = useRef<MediaRecorder | null>(null)
-  // teacher
+const EMPTY_ARCADE: ArcadeStats = {
+  score: 0,
+  combo: 0,
+  bestCombo: 0,
+  multiplier: 1,
+  perfect: 0,
+  good: 0,
+  ok: 0,
+  miss: 0,
+  accuracy: 100
+}
+const ARCADE_KEY = 'klidim-arcade-best'
+function loadArcadeBest(): Record<string, number> {
+  try {
+    return JSON.parse(localStorage.getItem(ARCADE_KEY) || '{}')
+  } catch {
+    return {}
+  }
+}
+function saveArcadeBest(songName: string, score: number): { map: Record<string, number>; isNewBest: boolean; best: number } {
+  const map = loadArcadeBest()
+  const prev = map[songName] ?? 0
+  const isNewBest = score > prev && score > 0
+  const best = Math.max(prev, score)
+  if (isNewBest) {
+    map[songName] = score
+    try {
+      localStorage.setItem(ARCADE_KEY, JSON.stringify(map))
+    } catch {
+      /* ignore */
+    }
+  }
+  return { map, isNewBest, best }
+}
+
+  // teacher & arcade
   const [learn, setLearn] = useState(false)
+  const [arcade, setArcade] = useState(false)
+  const [arcadeStats, setArcadeStats] = useState<ArcadeStats>(EMPTY_ARCADE)
+  const [arcadeJudge, setArcadeJudge] = useState<JudgePopup | null>(null)
+  const [arcadeResult, setArcadeResult] = useState<(ArcadeStats & { isNewBest: boolean; best: number }) | null>(null)
+  const [arcadeBest, setArcadeBest] = useState<Record<string, number>>(loadArcadeBest)
+  const judgeSeq = useRef(0)
   const [mine, setMine] = useState<number[]>([0])
   const [lesson, setLesson] = useState<Lesson | null>(null)
   const [teacher, setTeacher] = useState<Teacher | null>(null)
@@ -473,6 +524,28 @@ export function App(): React.JSX.Element {
     }
   }, [describe])
 
+  // arcade events
+  const songRef = useRef<Song | null>(null)
+  songRef.current = song
+  useEffect(() => {
+    engine.onArcade = (e: ArcadeEvent) => {
+      if (e.type === 'judge') {
+        setArcadeStats(e.stats)
+        setArcadeJudge({ midi: e.midi, rating: e.rating, points: e.points, seq: ++judgeSeq.current })
+      } else if (e.type === 'done') {
+        setArcadeStats(e.stats)
+        const name = songRef.current?.name ?? ''
+        const { map, isNewBest, best } = name ? saveArcadeBest(name, e.stats.score) : { map: arcadeBest, isNewBest: false, best: e.stats.score }
+        setArcadeBest(map)
+        setArcadeResult({ ...e.stats, isNewBest, best })
+        setPlaying(false)
+      }
+    }
+    return () => {
+      engine.onArcade = null
+    }
+  }, [arcadeBest])
+
   // computer keyboard
   const pressed = useRef(new Map<string, number>())
   useEffect(() => {
@@ -557,6 +630,10 @@ export function App(): React.JSX.Element {
     engine.setSpeed(1)
     setMenu(false)
     setLearn(false)
+    setArcade(false)
+    setArcadeStats(EMPTY_ARCADE)
+    setArcadeJudge(null)
+    setArcadeResult(null)
     setLesson(null)
     setTeacher(null)
     setResult(null)
@@ -566,6 +643,8 @@ export function App(): React.JSX.Element {
     if (engine.playing) engine.pause()
     else {
       setResult(null)
+      setArcadeResult(null)
+      if (arcade && engine.time === 0) setArcadeStats(EMPTY_ARCADE)
       engine.play()
     }
     setPlaying(engine.playing)
@@ -575,6 +654,7 @@ export function App(): React.JSX.Element {
     setPlaying(false)
     setTime(0)
     if (engine.learn) setProgress(engine.lessonProgress)
+    if (engine.arcade) setArcadeStats(engine.arcadeStats())
   }
   const toggleLoop = (): void => {
     const next = !loop
@@ -630,14 +710,15 @@ export function App(): React.JSX.Element {
     setMuted([...engine.muted])
   }
 
-  // ---------- teacher ----------
-  const setMode = (on: boolean, tracks = mine): void => {
+  // ---------- teacher & arcade ----------
+  const setSongMode = (mode: 'listen' | 'arcade' | 'teach', tracks = mine): void => {
     if (!song) return
     const valid = tracks.filter((t) => t < song.tracks.length)
     const use = valid.length ? valid : [0]
     engine.stop()
-    engine.setLearn(on, use)
-    if (on) {
+    engine.setLearn(mode === 'teach', use)
+    engine.setArcade(mode === 'arcade', use)
+    if (mode !== 'listen') {
       engine.loop = false
       engine.loopA = null
       engine.loopB = null
@@ -646,12 +727,16 @@ export function App(): React.JSX.Element {
     }
     setPlaying(false)
     setTime(0)
-    setLearn(on)
+    setLearn(mode === 'teach')
+    setArcade(mode === 'arcade')
+    setArcadeStats(EMPTY_ARCADE)
+    setArcadeJudge(null)
+    setArcadeResult(null)
     setMine(use)
     setResult(null)
     setProgress(engine.lessonProgress)
     setTeacher(
-      on
+      mode === 'teach'
         ? { text: lesson?.intro ?? 'אני אחכה לכם בכל צליל. הקלידים שצריך לנגן יהבהבו בצהוב. לחצו ▶ כשאתם מוכנים.', tone: 'info' }
         : null
     )
@@ -659,7 +744,7 @@ export function App(): React.JSX.Element {
   const toggleMine = (i: number): void => {
     const next = mine.includes(i) ? mine.filter((t) => t !== i) : [...mine, i].sort()
     if (!next.length) return
-    setMode(true, next)
+    setSongMode(arcade ? 'arcade' : 'teach', next)
   }
   const startLesson = (l: Lesson): void => {
     const s = l.make()
@@ -1101,15 +1186,18 @@ export function App(): React.JSX.Element {
                 ))}
               </div>
               <div className="seg mode" title="איך לנגן את השיר">
-                <button className={!learn ? 'on' : ''} onClick={() => setMode(false)}>האזנה</button>
-                <button className={learn ? 'on teach' : ''} onClick={() => setMode(true)}>
+                <button className={!learn && !arcade ? 'on' : ''} onClick={() => setSongMode('listen')}>האזנה</button>
+                <button className={arcade ? 'on arcade' : ''} onClick={() => setSongMode('arcade')}>
+                  <Icon name="sparkles" /> ארקייד
+                </button>
+                <button className={learn ? 'on teach' : ''} onClick={() => setSongMode('teach')}>
                   <Icon name="teacher" /> עם מורה
                 </button>
               </div>
               <div className="tracks">
-                {learn && <span className="tracks-label">אני מנגן:</span>}
+                {(learn || arcade) && <span className="tracks-label">אני מנגן:</span>}
                 {song.tracks.map((t, i) =>
-                  learn ? (
+                  learn || arcade ? (
                     <button key={i} className={`track ${mine.includes(i) ? 'mine' : 'off'}`} onClick={() => toggleMine(i)}>
                       <span className="dot" style={{ background: TRACK_COLORS[i % TRACK_COLORS.length] }} />
                       {t.name}
@@ -1128,6 +1216,37 @@ export function App(): React.JSX.Element {
                 )}
               </div>
             </div>
+
+            {arcade && (
+              <div className="arcade-hud" role="status" aria-live="polite">
+                <div className="arcade-stat">
+                  <span>ניקוד</span>
+                  <b dir="ltr">{arcadeStats.score.toLocaleString()}</b>
+                </div>
+                <div className={`arcade-stat combo ${arcadeStats.combo >= 8 ? 'hot' : ''}`}>
+                  <span>רצף</span>
+                  <b dir="ltr">
+                    {arcadeStats.combo}
+                    {arcadeStats.multiplier > 1 && <em> ×{arcadeStats.multiplier}</em>}
+                  </b>
+                </div>
+                <div className="arcade-stat">
+                  <span>דיוק</span>
+                  <b dir="ltr">{arcadeStats.accuracy}%</b>
+                </div>
+                {(arcadeBest[song.name] ?? 0) > 0 && (
+                  <div className="arcade-stat best">
+                    <span>שיא</span>
+                    <b dir="ltr">{arcadeBest[song.name].toLocaleString()}</b>
+                  </div>
+                )}
+                {!playing && (
+                  <button className="btn primary" onClick={togglePlay}>
+                    <Icon name="play" /> התחל אתגר
+                  </button>
+                )}
+              </div>
+            )}
 
             {learn && teacher && (
               <div className={`teacher ${teacher.tone}`} role="status" aria-live="polite">
@@ -1201,6 +1320,7 @@ export function App(): React.JSX.Element {
           visualMode={prefs.visualMode}
           scaleNotes={scaleNotes}
           scaleRoot={prefs.scaleRoot}
+          arcadeJudge={arcade ? arcadeJudge : null}
           onPlayNote={() => setPlayed(true)}
         />
       </main>
@@ -1687,6 +1807,46 @@ export function App(): React.JSX.Element {
               איפוס להגדרות ברירת המחדל
             </button>
           </aside>
+        </div>
+      )}
+
+      {arcadeResult && (
+        <div className="modal-wrap" onClick={() => setArcadeResult(null)}>
+          <div className="modal result arcade-result" onClick={(e) => e.stopPropagation()}>
+            <div className="arcade-grade" data-grade={arcadeResult.accuracy >= 95 ? 'S' : arcadeResult.accuracy >= 85 ? 'A' : arcadeResult.accuracy >= 70 ? 'B' : 'C'}>
+              {arcadeResult.accuracy >= 95 ? 'S' : arcadeResult.accuracy >= 85 ? 'A' : arcadeResult.accuracy >= 70 ? 'B' : 'C'}
+            </div>
+            <h2>
+              {arcadeResult.isNewBest ? 'שיא חדש! 🏆' : arcadeResult.accuracy >= 85 ? 'ביצוע אדיר!' : 'סיכום מצב ארקייד'}
+            </h2>
+            <div className="stats">
+              <div><b>{arcadeResult.score.toLocaleString()}</b><span>ניקוד סופי</span></div>
+              <div><b>{arcadeResult.accuracy}%</b><span>דיוק</span></div>
+              <div><b>{arcadeResult.bestCombo}</b><span>רצף שיא</span></div>
+              <div><b>{arcadeResult.best.toLocaleString()}</b><span>שיא בשיר</span></div>
+            </div>
+            <div className="arcade-breakdown">
+              <span className="perf">מושלם: {arcadeResult.perfect}</span>
+              <span className="good">טוב: {arcadeResult.good}</span>
+              <span className="ok">כמעט: {arcadeResult.ok}</span>
+              <span className="miss">פספוס: {arcadeResult.miss}</span>
+            </div>
+            <div className="modal-actions">
+              <button
+                className="btn primary"
+                onClick={() => {
+                  setArcadeResult(null)
+                  setArcadeStats(EMPTY_ARCADE)
+                  engine.seek(0)
+                  engine.play()
+                  setPlaying(true)
+                }}
+              >
+                שחק שוב
+              </button>
+              <button className="btn" onClick={() => setArcadeResult(null)}>סגור</button>
+            </div>
+          </div>
         </div>
       )}
 
