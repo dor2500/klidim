@@ -36,7 +36,7 @@ import { AI_STYLES, composeAiSong, generateAiReply, type AiLevel, type AiStyle }
 import { HarmonicWheel } from './HarmonicWheel'
 import { pickAudioFile, songFromAudio } from './audioToMidi'
 
-const APP_VERSION = '1.0.2'
+const APP_VERSION = '1.0.3'
 
 type DesktopApi = {
   isPortable?: boolean
