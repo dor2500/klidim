@@ -3,7 +3,6 @@
 import * as Tone from 'tone'
 import { makeSong, type Note, type Song } from './music'
 import { INSTRUMENTS, type InstrumentId } from './instruments'
-import { isRustDesktop, rustSend } from './rustBridge'
 
 const SAMPLE_NAMES = ['A0', ...[1, 2, 3, 4, 5, 6, 7].flatMap((o) => ['C', 'Ds', 'Fs', 'A'].map((n) => n + o)), 'C8']
 /** Wall clock in seconds; recording timing must not depend on the audio clock running. */
@@ -70,9 +69,14 @@ class Engine {
   private input!: Tone.Gain
   private eq!: Tone.EQ3
   private filter!: Tone.Filter
+  private distortion!: Tone.Distortion
+  private chorusFx!: Tone.Chorus
+  private phaserFx!: Tone.Phaser
   private delay!: Tone.FeedbackDelay
   private reverb!: Tone.Reverb
+  private limiter!: Tone.Limiter
   private out!: Tone.Volume
+  private mediaDest: MediaStreamAudioDestinationNode | null = null
   private analyser: Tone.Analyser | null = null
   tuningHz: 432 | 440 | 442 = 440
   ready = false
@@ -161,15 +165,20 @@ class Engine {
 
   async init(fx: Effects): Promise<void> {
     Tone.setContext(new Tone.Context({ latencyHint: 'interactive', lookAhead: 0 }))
-    this.out = new Tone.Volume(isRustDesktop() ? -100 : 0).toDestination()
-    if (isRustDesktop()) this.out.mute = true
+    this.limiter = new Tone.Limiter(-0.5).toDestination()
+    this.out = new Tone.Volume(3).connect(this.limiter)
     this.reverb = new Tone.Reverb({ decay: 2.8, preDelay: 0.01 })
     await this.reverb.generate()
     this.delay = new Tone.FeedbackDelay({ delayTime: 0.25, feedback: 0.3 })
+    this.distortion = new Tone.Distortion(0)
+    this.chorusFx = new Tone.Chorus(1.5, 3.5, 0.4).start()
+    this.chorusFx.wet.value = 0.1
+    this.phaserFx = new Tone.Phaser({ frequency: 0.7, octaves: 3, baseFrequency: 350 })
+    this.phaserFx.wet.value = 0
     this.filter = new Tone.Filter({ type: 'lowpass', frequency: 20000, rolloff: -12 })
     this.eq = new Tone.EQ3({ low: 0, mid: 0, high: 0 })
     this.input = new Tone.Gain(1)
-    this.input.chain(this.eq, this.filter, this.delay, this.reverb, this.out)
+    this.input.chain(this.eq, this.distortion, this.filter, this.chorusFx, this.phaserFx, this.delay, this.reverb, this.out)
     this.setEffects(fx)
 
     const base = new URL('samples/', document.baseURI).href
@@ -234,7 +243,6 @@ class Engine {
   }
 
   setInstrument(id: InstrumentId): void {
-    rustSend({ type: 'set_instrument', id })
     if (!this.ready) {
       this.instrument = id
       return
@@ -297,7 +305,6 @@ class Engine {
   setLayer(id: InstrumentId | 'none', mix = this.layerMix): void {
     this.layerInstrument = id
     this.layerMix = Math.max(0.1, Math.min(1, mix))
-    rustSend({ type: 'set_layer', id, mix: this.layerMix })
     if (!this.ready || id === 'none') {
       this.layerVoice?.releaseAll(Tone.now())
       this.layerVoice = null
@@ -313,16 +320,6 @@ class Engine {
   }
 
   setEffects(fx: Effects): void {
-    rustSend({
-      type: 'set_fx',
-      reverb: fx.reverb,
-      delay: fx.delay,
-      delayTime: fx.delayTime,
-      brightness: fx.brightness,
-      eqLow: fx.eqLow ?? 0,
-      eqMid: fx.eqMid ?? 0,
-      eqHigh: fx.eqHigh ?? 0
-    })
     if (!this.reverb) return
     this.reverb.wet.rampTo(fx.reverb * 0.6, 0.05)
     this.delay.wet.rampTo(fx.delay * 0.5, 0.05)
@@ -333,6 +330,47 @@ class Engine {
       this.eq.low.rampTo(fx.eqLow ?? 0, 0.05)
       this.eq.mid.rampTo(fx.eqMid ?? 0, 0.05)
       this.eq.high.rampTo(fx.eqHigh ?? 0, 0.05)
+    }
+  }
+
+  setProFx(opts: { masterVol: number; drive: number; chorus: number; phaser: number }): void {
+    if (this.out) {
+      if (opts.masterVol <= 0.01) {
+        this.out.mute = true
+      } else {
+        this.out.mute = false
+        // mult 1.0 -> +2 dB, mult 2.5 -> +10 dB
+        const db = 2 + 20 * Math.log10(opts.masterVol)
+        this.out.volume.rampTo(Math.min(12, Math.max(-48, db)), 0.05)
+      }
+    }
+    if (this.distortion) this.distortion.distortion = Math.max(0, Math.min(0.9, opts.drive * 0.8))
+    if (this.chorusFx) this.chorusFx.wet.rampTo(opts.chorus * 0.7, 0.05)
+    if (this.phaserFx) this.phaserFx.wet.rampTo(opts.phaser * 0.7, 0.05)
+  }
+
+  getAudioCaptureStream(): MediaStream | null {
+    if (!this.limiter) return null
+    if (!this.mediaDest) {
+      const ctx = Tone.getContext().rawContext as AudioContext
+      this.mediaDest = ctx.createMediaStreamDestination()
+      this.limiter.connect(this.mediaDest as unknown as Tone.InputNode)
+    }
+    return this.mediaDest.stream
+  }
+
+  triggerDrum(pad: string): void {
+    void this.resume()
+    const now = Tone.now()
+    if (pad === 'Kick' || pad === 'SubDrop') {
+      this.kickSynth?.triggerAttackRelease(pad === 'SubDrop' ? 'G0' : 'C1', pad === 'SubDrop' ? '4n' : '8n', now, 0.95)
+    } else if (pad === 'Snare' || pad === 'Clap' || pad === 'Rim') {
+      this.snareSynth?.triggerAttackRelease(pad === 'Rim' ? '32n' : '16n', now, 0.85)
+    } else if (pad === 'HatClosed' || pad === 'HatOpen' || pad === 'Crash' || pad === 'Ride' || pad === 'Shaker') {
+      this.hatSynth?.triggerAttackRelease(pad === 'HatClosed' || pad === 'Shaker' ? '32n' : '8n', now, 0.65)
+    } else {
+      const note = pad === 'TomLow' ? 'G2' : pad === 'TomMid' ? 'C3' : pad === 'TomHigh' ? 'F3' : 'C4'
+      this.kickSynth?.triggerAttackRelease(note, '16n', now, 0.8)
     }
   }
 
@@ -375,13 +413,9 @@ class Engine {
     if (this.sounding.has(m)) this.release(m)
     this.held.add(m)
     this.sounding.add(m)
-    if (isRustDesktop()) {
-      rustSend({ type: 'note_on', midi: m, velocity })
-    } else {
-      this.voice.triggerAttack(this.pitch(m) as never, Tone.now(), velocity)
-      if (this.layerVoice && this.layerInstrument !== 'none' && this.layerInstrument !== this.instrument) {
-        this.layerVoice.triggerAttack(this.pitch(m) as never, Tone.now(), velocity * this.layerMix)
-      }
+    this.voice.triggerAttack(this.pitch(m) as never, Tone.now(), velocity)
+    if (this.layerVoice && this.layerInstrument !== 'none' && this.layerInstrument !== this.instrument) {
+      this.layerVoice.triggerAttack(this.pitch(m) as never, Tone.now(), velocity * this.layerMix)
     }
     if (this.recording) this.recOpen.set(m, { t: wall() - this.recStart, v: velocity })
     if (this.loopRec) this.loopOpen.set(m, { t: wall() - this.loopStart, v: velocity })
@@ -408,14 +442,10 @@ class Engine {
 
   private release(m: number): void {
     if (!this.sounding.delete(m)) return
-    if (isRustDesktop()) {
-      rustSend({ type: 'note_off', midi: m })
-    } else {
-      const t = Tone.now()
-      this.voice?.triggerRelease(this.pitch(m) as never, t)
-      if (this.layerVoice && this.layerInstrument !== 'none' && this.layerInstrument !== this.instrument) {
-        this.layerVoice.triggerRelease(this.pitch(m) as never, t)
-      }
+    const t = Tone.now()
+    this.voice?.triggerRelease(this.pitch(m) as never, t)
+    if (this.layerVoice && this.layerInstrument !== 'none' && this.layerInstrument !== this.instrument) {
+      this.layerVoice.triggerRelease(this.pitch(m) as never, t)
     }
     const open = this.recOpen.get(m)
     if (this.recording && open) {
@@ -434,7 +464,6 @@ class Engine {
 
   setSustain(on: boolean): void {
     this.sustain = on
-    rustSend({ type: 'set_sustain', on })
     if (!on) for (const m of [...this.sounding]) if (!this.held.has(m)) this.release(m)
   }
   get sustainOn(): boolean {
@@ -530,14 +559,9 @@ class Engine {
         this.arpIdx++
       }
       const dur = Math.max(0.08, (60 / this.bpm / 2) * 0.85)
-      if (isRustDesktop()) {
-        rustSend({ type: 'note_on', midi: m, velocity: 0.75 })
-        setTimeout(() => rustSend({ type: 'note_off', midi: m }), dur * 1000)
-      } else {
-        this.voice.triggerAttackRelease(toNoteName(m), dur, Tone.now(), 0.75)
-        if (this.layerVoice && this.layerInstrument !== 'none' && this.layerInstrument !== this.instrument) {
-          this.layerVoice.triggerAttackRelease(toNoteName(m), dur, Tone.now(), 0.75 * this.layerMix)
-        }
+      this.voice.triggerAttackRelease(toNoteName(m), dur, Tone.now(), 0.75)
+      if (this.layerVoice && this.layerInstrument !== 'none' && this.layerInstrument !== this.instrument) {
+        this.layerVoice.triggerAttackRelease(toNoteName(m), dur, Tone.now(), 0.75 * this.layerMix)
       }
     }
     step()
@@ -754,16 +778,7 @@ class Engine {
       if (this.waiting) at = now
       if (at < now - 0.05) continue
       at = Math.max(at, now)
-      if (isRustDesktop()) {
-        const delayMs = Math.max(0, (at - now) * 1000)
-        const durMs = Math.max(40, (n.duration / this.speed) * 1000)
-        setTimeout(() => {
-          rustSend({ type: 'note_on', midi: n.midi, velocity: n.velocity })
-          setTimeout(() => rustSend({ type: 'note_off', midi: n.midi }), durMs)
-        }, delayMs)
-      } else {
-        this.voice.triggerAttackRelease(this.pitch(n.midi) as never, n.duration / this.speed, at, n.velocity)
-      }
+      this.voice.triggerAttackRelease(this.pitch(n.midi) as never, n.duration / this.speed, at, n.velocity)
     }
 
     // arcade: detect missed notes that passed the hit window

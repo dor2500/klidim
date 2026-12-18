@@ -35,12 +35,13 @@ import { Icon } from './icons'
 import { AI_STYLES, composeAiSong, generateAiReply, type AiLevel, type AiStyle } from './ai'
 import { HarmonicWheel } from './HarmonicWheel'
 import { pickAudioFile, songFromAudio } from './audioToMidi'
-import { isRustDesktop, onRustEvent, rustSend } from './rustBridge'
 
-const APP_VERSION = '2.0.1'
+const APP_VERSION = '2.0.2'
 
 type DesktopApi = {
   isPortable?: boolean
+  getScreenSource?: () => Promise<string | null>
+  saveMedia?: (defaultName: string, ext: string, data: Uint8Array) => Promise<string | null>
   installUpdate?: (url: string, fileName: string) => Promise<{ ok: boolean; error?: string }>
   onUpdateProgress?: (cb: (pct: number) => void) => () => void
 }
@@ -234,16 +235,10 @@ export function App(): React.JSX.Element {
   const [played, setPlayed] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
   const [screenRec, setScreenRec] = useState(false)
-  const [wavRec, setWavRec] = useState(false)
-  const [rustStudioOpen, setRustStudioOpen] = useState(false)
+  const screenRecorderRef = useRef<{ recorder: MediaRecorder; stream: MediaStream } | null>(null)
+  const [studioOpen, setStudioOpen] = useState(false)
   const [masterVol, setMasterVol] = useState(1.25)
-  const [proFx, setProFx] = useState({ drive: 0, chorus: 0.12, phaser: 0, pitchBend: 0, modWheel: 0 })
-  const [splitCfg, setSplitCfg] = useState<{ enabled: boolean; note: number; left: InstrumentId }>({
-    enabled: false,
-    note: 60,
-    left: 'bass'
-  })
-  const [sf2Name, setSf2Name] = useState<string | null>(null)
+  const [proFx, setProFx] = useState({ drive: 0, chorus: 0.1, phaser: 0 })
   const [earKind, setEarKind] = useState<'interval' | 'chord'>('interval')
   const [earQ, setEarQ] = useState<{ notes: number[]; options: string[]; correct: number }>({
     notes: [60, 64],
@@ -308,15 +303,6 @@ function saveArcadeBest(songName: string, score: number): { map: Record<string, 
   const [progress, setProgress] = useState({ index: 0, total: 0 })
   const [result, setResult] = useState<(LessonStats & { stars: number }) | null>(null)
   const [stars, setStars] = useState<Record<string, number>>(loadProgress)
-
-  useEffect(() => {
-    return onRustEvent((ev) => {
-      if (ev.type === 'screen_rec') setScreenRec(Boolean(ev.active))
-      if (ev.type === 'wav_rec') setWavRec(Boolean(ev.active))
-      if (ev.type === 'sf2_loaded') setSf2Name((ev.name as string) || 'SoundFont.sf2')
-      if (ev.type === 'toast' && typeof ev.msg === 'string') setToast(ev.msg)
-    })
-  }, [])
   const seeking = useRef(false)
 
   const say = useCallback((msg: string) => {
@@ -1087,21 +1073,66 @@ function saveArcadeBest(songName: string, score: number): { map: Record<string, 
           <button
             className={`title-btn ${screenRec ? 'has-update' : ''}`}
             style={screenRec ? { borderColor: '#ef4444', color: '#ef4444' } : undefined}
-            onClick={() => {
-              if (!isRustDesktop()) {
+            onClick={async () => {
+              if (screenRecorderRef.current) {
+                screenRecorderRef.current.recorder.stop()
+                return
+              }
+              const api = desktopApi()
+              if (!api?.getScreenSource || !api?.saveMedia) {
                 say('הקלטת מסך זמינה באפליקציית הדסקטופ')
                 return
               }
-              rustSend({ type: 'toggle_screen_record' })
+              try {
+                const sourceId = await api.getScreenSource()
+                if (!sourceId) {
+                  say('לא נמצא חלון להקלטה')
+                  return
+                }
+                const videoStream = await navigator.mediaDevices.getUserMedia({
+                  audio: false,
+                  video: {
+                    mandatory: {
+                      chromeMediaSource: 'desktop',
+                      chromeMediaSourceId: sourceId
+                    }
+                  } as unknown as MediaTrackConstraints
+                })
+                const tracks = [...videoStream.getVideoTracks()]
+                const audioStream = engine.getAudioCaptureStream()
+                if (audioStream) tracks.push(...audioStream.getAudioTracks())
+                const combined = new MediaStream(tracks)
+                const chunks: BlobPart[] = []
+                const recorder = new MediaRecorder(combined, { mimeType: 'video/webm;codecs=vp9,opus' })
+                recorder.ondataavailable = (e) => {
+                  if (e.data.size > 0) chunks.push(e.data)
+                }
+                recorder.onstop = async () => {
+                  combined.getTracks().forEach((t) => t.stop())
+                  videoStream.getTracks().forEach((t) => t.stop())
+                  screenRecorderRef.current = null
+                  setScreenRec(false)
+                  const blob = new Blob(chunks, { type: 'video/webm' })
+                  const buf = new Uint8Array(await blob.arrayBuffer())
+                  const saved = await api.saveMedia?.('klidim-recording.webm', 'webm', buf)
+                  if (saved) say('הקלטת המסך נשמרה בהצלחה!')
+                }
+                screenRecorderRef.current = { recorder, stream: combined }
+                recorder.start(250)
+                setScreenRec(true)
+                say('🎬 מקליט מסך + אודיו... לחצו שוב לעצירה')
+              } catch {
+                say('לא ניתן להתחיל הקלטת מסך')
+              }
             }}
-            title="הקלטת מסך + אודיו של התוכנה לקובץ MP4"
+            title="הקלטת מסך + אודיו של התוכנה"
           >
             <span>{screenRec ? '⏹ עצור וידאו' : '🎬 הקלט מסך'}</span>
           </button>
           <button
             className="title-btn"
-            onClick={() => setRustStudioOpen(true)}
-            title="מכונת תופים, אימון שמיעה וייצוא WAV"
+            onClick={() => setStudioOpen(true)}
+            title="מכונת תופים ואימון שמיעה"
           >
             <span>🥁 תופים ואימון</span>
           </button>
@@ -1772,19 +1803,19 @@ function saveArcadeBest(songName: string, score: number): { map: Record<string, 
             </section>
 
             <section>
-              <h3>🎛️ מנוע Rust ואפקטים מתקדמים</h3>
+              <h3>🎛️ עוצמה ואפקטים מתקדמים</h3>
               <div className="row">
                 <span>עוצמה ראשית ({Math.round(masterVol * 100)}%)</span>
                 <input
                   type="range"
                   min={0}
-                  max={3}
+                  max={2.5}
                   step={0.05}
                   value={masterVol}
                   onChange={(e) => {
                     const v = Number(e.target.value)
                     setMasterVol(v)
-                    rustSend({ type: 'set_pro_fx', masterVol: v, ...proFx })
+                    engine.setProFx({ masterVol: v, ...proFx })
                   }}
                 />
               </div>
@@ -1799,7 +1830,7 @@ function saveArcadeBest(songName: string, score: number): { map: Record<string, 
                   onChange={(e) => {
                     const n = { ...proFx, drive: Number(e.target.value) }
                     setProFx(n)
-                    rustSend({ type: 'set_pro_fx', masterVol, ...n })
+                    engine.setProFx({ masterVol, ...n })
                   }}
                 />
               </div>
@@ -1814,7 +1845,7 @@ function saveArcadeBest(songName: string, score: number): { map: Record<string, 
                   onChange={(e) => {
                     const n = { ...proFx, chorus: Number(e.target.value) }
                     setProFx(n)
-                    rustSend({ type: 'set_pro_fx', masterVol, ...n })
+                    engine.setProFx({ masterVol, ...n })
                   }}
                 />
               </div>
@@ -1829,74 +1860,9 @@ function saveArcadeBest(songName: string, score: number): { map: Record<string, 
                   onChange={(e) => {
                     const n = { ...proFx, phaser: Number(e.target.value) }
                     setProFx(n)
-                    rustSend({ type: 'set_pro_fx', masterVol, ...n })
+                    engine.setProFx({ masterVol, ...n })
                   }}
                 />
-              </div>
-              <div className="row">
-                <span>Pitch Bend ({proFx.pitchBend.toFixed(1)})</span>
-                <input
-                  type="range"
-                  min={-2}
-                  max={2}
-                  step={0.1}
-                  value={proFx.pitchBend}
-                  onChange={(e) => {
-                    const n = { ...proFx, pitchBend: Number(e.target.value) }
-                    setProFx(n)
-                    rustSend({ type: 'set_pro_fx', masterVol, ...n })
-                  }}
-                />
-              </div>
-              <div className="row">
-                <span>פיצול מקלדת (Split)</span>
-                <div className="seg">
-                  <button
-                    className={splitCfg.enabled ? 'on' : ''}
-                    onClick={() => {
-                      const n = { ...splitCfg, enabled: true }
-                      setSplitCfg(n)
-                      rustSend({ type: 'set_split', ...n })
-                    }}
-                  >
-                    פעיל
-                  </button>
-                  <button
-                    className={!splitCfg.enabled ? 'on' : ''}
-                    onClick={() => {
-                      const n = { ...splitCfg, enabled: false }
-                      setSplitCfg(n)
-                      rustSend({ type: 'set_split', ...n })
-                    }}
-                  >
-                    כבוי
-                  </button>
-                </div>
-              </div>
-              {splitCfg.enabled && (
-                <div className="row">
-                  <span>כלי ליד שמאל</span>
-                  <select
-                    value={splitCfg.left}
-                    onChange={(e) => {
-                      const n = { ...splitCfg, left: e.target.value as InstrumentId }
-                      setSplitCfg(n)
-                      rustSend({ type: 'set_split', ...n })
-                    }}
-                  >
-                    {INSTRUMENTS.map((ins) => (
-                      <option key={ins.id} value={ins.id}>
-                        {ins.emoji} {ins.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-              <div className="row">
-                <span>SoundFont (.sf2)</span>
-                <button className="btn" onClick={() => rustSend({ type: 'load_sf2' })}>
-                  {sf2Name ? `📦 ${sf2Name}` : '📦 טען קובץ SF2'}
-                </button>
               </div>
             </section>
 
@@ -2069,10 +2035,10 @@ function saveArcadeBest(songName: string, score: number): { map: Record<string, 
         </div>
       )}
 
-      {rustStudioOpen && (
-        <div className="modal-wrap" onClick={() => setRustStudioOpen(false)}>
+      {studioOpen && (
+        <div className="modal-wrap" onClick={() => setStudioOpen(false)}>
           <div className="modal" style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
-            <h2>🥁 תופים, אימון שמיעה והקלטת WAV</h2>
+            <h2>🥁 מכונת תופים ואימון שמיעה</h2>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8, margin: '12px 0' }}>
               {[
                 ['Kick', 'בייס'],
@@ -2096,7 +2062,7 @@ function saveArcadeBest(songName: string, score: number): { map: Record<string, 
                   key={pad}
                   className="btn"
                   style={{ justifyContent: 'center', padding: '10px 6px' }}
-                  onPointerDown={() => rustSend({ type: 'trigger_drum', pad })}
+                  onPointerDown={() => engine.triggerDrum(pad)}
                 >
                   {lbl}
                 </button>
@@ -2179,17 +2145,8 @@ function saveArcadeBest(songName: string, score: number): { map: Record<string, 
               </div>
             </div>
 
-            <div style={{ borderTop: '1px solid rgba(255,255,255,0.1)', paddingTop: 12, marginTop: 12, display: 'flex', gap: 8 }}>
-              <button
-                className={`btn ${wavRec ? 'primary' : ''}`}
-                onClick={() => rustSend({ type: 'toggle_wav_record' })}
-              >
-                {wavRec ? '⏹ עצור הקלטת WAV' : '🎙 הקלט אודיו (WAV)'}
-              </button>
-              <button className="btn" onClick={() => rustSend({ type: 'export_wav' })}>
-                💿 ייצא קובץ WAV
-              </button>
-              <button className="btn" style={{ marginRight: 'auto' }} onClick={() => setRustStudioOpen(false)}>
+            <div style={{ marginTop: 14, display: 'flex', justifyContent: 'flex-end' }}>
+              <button className="btn primary" onClick={() => setStudioOpen(false)}>
                 סגירה
               </button>
             </div>

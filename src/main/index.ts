@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, net, protocol, session, shell } from 'electron'
+import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, net, protocol, session, shell } from 'electron'
 import { basename, join, normalize, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createWriteStream } from 'node:fs'
@@ -112,6 +112,24 @@ app.whenReady().then(() => {
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'שגיאה בהתקנת העדכון' }
     }
+  })
+
+  ipcMain.handle('get-screen-source', async () => {
+    const sources = await desktopCapturer.getSources({ types: ['window'] })
+    const match = sources.find((s) => s.name.includes('קלידים') || s.name.includes('Klidim')) ?? sources[0]
+    return match ? match.id : null
+  })
+
+  ipcMain.handle('save-media', async (e, defaultName: string, ext: string, data: Uint8Array) => {
+    const win = BrowserWindow.fromWebContents(e.sender)!
+    const r = await dialog.showSaveDialog(win, {
+      title: 'שמירת הקלטה',
+      defaultPath: defaultName,
+      filters: [{ name: ext.toUpperCase(), extensions: [ext] }]
+    })
+    if (r.canceled || !r.filePath) return null
+    await writeFile(r.filePath, Buffer.from(data))
+    return r.filePath
   })
 
   createWindow()
