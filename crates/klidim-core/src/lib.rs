@@ -1,0 +1,9 @@
+pub mod ai;
+pub mod audio_engine;
+pub mod audio_to_midi;
+pub mod instruments;
+pub mod lessons;
+pub mod midi_io;
+pub mod music;
+pub mod songs;
+pub mod theory;
