@@ -67,6 +67,7 @@ class Engine {
   layerMix = 0.55
   private layerVoice: Voice | null = null
   private input!: Tone.Gain
+  private comp!: Tone.Compressor
   private eq!: Tone.EQ3
   private filter!: Tone.Filter
   private distortion!: Tone.Distortion
@@ -165,8 +166,9 @@ class Engine {
 
   async init(fx: Effects): Promise<void> {
     Tone.setContext(new Tone.Context({ latencyHint: 'interactive', lookAhead: 0 }))
-    this.limiter = new Tone.Limiter(-0.5).toDestination()
-    this.out = new Tone.Volume(3).connect(this.limiter)
+    this.limiter = new Tone.Limiter(-0.2).toDestination()
+    this.out = new Tone.Volume(6).connect(this.limiter)
+    this.comp = new Tone.Compressor({ threshold: -20, ratio: 3.5, attack: 0.004, release: 0.14 })
     this.reverb = new Tone.Reverb({ decay: 2.8, preDelay: 0.01 })
     await this.reverb.generate()
     this.delay = new Tone.FeedbackDelay({ delayTime: 0.25, feedback: 0.3 })
@@ -177,8 +179,9 @@ class Engine {
     this.phaserFx.wet.value = 0
     this.filter = new Tone.Filter({ type: 'lowpass', frequency: 20000, rolloff: -12 })
     this.eq = new Tone.EQ3({ low: 0, mid: 0, high: 0 })
-    this.input = new Tone.Gain(1)
-    this.input.chain(this.eq, this.distortion, this.filter, this.chorusFx, this.phaserFx, this.delay, this.reverb, this.out)
+    // Makeup gain (2.6x) brings quiet Salamander MP3 samples up to true full volume
+    this.input = new Tone.Gain(2.6)
+    this.input.chain(this.eq, this.distortion, this.filter, this.chorusFx, this.phaserFx, this.delay, this.reverb, this.comp, this.out)
     this.setEffects(fx)
 
     const base = new URL('samples/', document.baseURI).href
@@ -339,9 +342,9 @@ class Engine {
         this.out.mute = true
       } else {
         this.out.mute = false
-        // mult 1.0 -> +2 dB, mult 2.5 -> +10 dB
-        const db = 2 + 20 * Math.log10(opts.masterVol)
-        this.out.volume.rampTo(Math.min(12, Math.max(-48, db)), 0.05)
+        // mult 1.0 -> +6 dB, mult 2.5 -> +14 dB
+        const db = 6 + 20 * Math.log10(opts.masterVol)
+        this.out.volume.rampTo(Math.min(16, Math.max(-48, db)), 0.05)
       }
     }
     if (this.distortion) this.distortion.distortion = Math.max(0, Math.min(0.9, opts.drive * 0.8))

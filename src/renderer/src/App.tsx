@@ -36,7 +36,7 @@ import { AI_STYLES, composeAiSong, generateAiReply, type AiLevel, type AiStyle }
 import { HarmonicWheel } from './HarmonicWheel'
 import { pickAudioFile, songFromAudio } from './audioToMidi'
 
-const APP_VERSION = '2.0.2'
+const APP_VERSION = '2.0.3'
 
 type DesktopApi = {
   isPortable?: boolean
@@ -1079,31 +1079,24 @@ function saveArcadeBest(songName: string, score: number): { map: Record<string, 
                 return
               }
               const api = desktopApi()
-              if (!api?.getScreenSource || !api?.saveMedia) {
+              if (!api?.saveMedia || !navigator.mediaDevices?.getDisplayMedia) {
                 say('הקלטת מסך זמינה באפליקציית הדסקטופ')
                 return
               }
               try {
-                const sourceId = await api.getScreenSource()
-                if (!sourceId) {
-                  say('לא נמצא חלון להקלטה')
-                  return
-                }
-                const videoStream = await navigator.mediaDevices.getUserMedia({
-                  audio: false,
-                  video: {
-                    mandatory: {
-                      chromeMediaSource: 'desktop',
-                      chromeMediaSourceId: sourceId
-                    }
-                  } as unknown as MediaTrackConstraints
+                const videoStream = await navigator.mediaDevices.getDisplayMedia({
+                  video: true,
+                  audio: false
                 })
                 const tracks = [...videoStream.getVideoTracks()]
                 const audioStream = engine.getAudioCaptureStream()
                 if (audioStream) tracks.push(...audioStream.getAudioTracks())
                 const combined = new MediaStream(tracks)
                 const chunks: BlobPart[] = []
-                const recorder = new MediaRecorder(combined, { mimeType: 'video/webm;codecs=vp9,opus' })
+                const mime = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].find((m) =>
+                  MediaRecorder.isTypeSupported(m)
+                )
+                const recorder = mime ? new MediaRecorder(combined, { mimeType: mime }) : new MediaRecorder(combined)
                 recorder.ondataavailable = (e) => {
                   if (e.data.size > 0) chunks.push(e.data)
                 }

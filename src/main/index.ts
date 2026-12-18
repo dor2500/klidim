@@ -42,9 +42,16 @@ app.whenReady().then(() => {
     return net.fetch(pathToFileURL(p).toString())
   })
 
-  const midiPerm = (perm: string): boolean => perm === 'midi' || perm === 'midiSysex'
-  session.defaultSession.setPermissionRequestHandler((_wc, perm, cb) => cb(midiPerm(perm)))
-  session.defaultSession.setPermissionCheckHandler((_wc, perm) => midiPerm(perm))
+  const allowPerm = (perm: string): boolean =>
+    perm === 'midi' || perm === 'midiSysex' || perm === 'media' || perm === 'display-capture'
+  session.defaultSession.setPermissionRequestHandler((_wc, perm, cb) => cb(allowPerm(perm)))
+  session.defaultSession.setPermissionCheckHandler((_wc, perm) => allowPerm(perm))
+  session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+    const sources = await desktopCapturer.getSources({ types: ['window'] })
+    const match = sources.find((s) => s.name.includes('קלידים') || s.name.includes('Klidim')) ?? sources[0]
+    if (match) callback({ video: match })
+    else callback({})
+  })
 
   ipcMain.handle('open-midi', async (e) => {
     const win = BrowserWindow.fromWebContents(e.sender)!
