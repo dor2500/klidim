@@ -35,8 +35,9 @@ import { Icon } from './icons'
 import { AI_STYLES, composeAiSong, generateAiReply, type AiLevel, type AiStyle } from './ai'
 import { HarmonicWheel } from './HarmonicWheel'
 import { pickAudioFile, songFromAudio } from './audioToMidi'
+import { isRustDesktop, onRustEvent, rustSend } from './rustBridge'
 
-const APP_VERSION = '1.0.3'
+const APP_VERSION = '2.0.1'
 
 type DesktopApi = {
   isPortable?: boolean
@@ -232,6 +233,24 @@ export function App(): React.JSX.Element {
   })
   const [played, setPlayed] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
+  const [screenRec, setScreenRec] = useState(false)
+  const [wavRec, setWavRec] = useState(false)
+  const [rustStudioOpen, setRustStudioOpen] = useState(false)
+  const [masterVol, setMasterVol] = useState(1.25)
+  const [proFx, setProFx] = useState({ drive: 0, chorus: 0.12, phaser: 0, pitchBend: 0, modWheel: 0 })
+  const [splitCfg, setSplitCfg] = useState<{ enabled: boolean; note: number; left: InstrumentId }>({
+    enabled: false,
+    note: 60,
+    left: 'bass'
+  })
+  const [sf2Name, setSf2Name] = useState<string | null>(null)
+  const [earKind, setEarKind] = useState<'interval' | 'chord'>('interval')
+  const [earQ, setEarQ] = useState<{ notes: number[]; options: string[]; correct: number }>({
+    notes: [60, 64],
+    options: ['טרצה קטנה', 'טרצה גדולה', 'קוורטה', 'קווינטה', 'אוקטבה'],
+    correct: 1
+  })
+  const [earScore, setEarScore] = useState({ ok: 0, total: 0, msg: 'לחצו השמע ובחרו תשובה' })
   const [activeNotes, setActiveNotes] = useState<number[]>([])
   const [metroOn, setMetroOn] = useState(false)
   const [beat, setBeat] = useState<number | null>(null)
@@ -289,6 +308,15 @@ function saveArcadeBest(songName: string, score: number): { map: Record<string, 
   const [progress, setProgress] = useState({ index: 0, total: 0 })
   const [result, setResult] = useState<(LessonStats & { stars: number }) | null>(null)
   const [stars, setStars] = useState<Record<string, number>>(loadProgress)
+
+  useEffect(() => {
+    return onRustEvent((ev) => {
+      if (ev.type === 'screen_rec') setScreenRec(Boolean(ev.active))
+      if (ev.type === 'wav_rec') setWavRec(Boolean(ev.active))
+      if (ev.type === 'sf2_loaded') setSf2Name((ev.name as string) || 'SoundFont.sf2')
+      if (ev.type === 'toast' && typeof ev.msg === 'string') setToast(ev.msg)
+    })
+  }, [])
   const seeking = useRef(false)
 
   const say = useCallback((msg: string) => {
@@ -1057,6 +1085,27 @@ function saveArcadeBest(songName: string, score: number): { map: Record<string, 
             <span>סטודיו AI</span>
           </button>
           <button
+            className={`title-btn ${screenRec ? 'has-update' : ''}`}
+            style={screenRec ? { borderColor: '#ef4444', color: '#ef4444' } : undefined}
+            onClick={() => {
+              if (!isRustDesktop()) {
+                say('הקלטת מסך זמינה באפליקציית הדסקטופ')
+                return
+              }
+              rustSend({ type: 'toggle_screen_record' })
+            }}
+            title="הקלטת מסך + אודיו של התוכנה לקובץ MP4"
+          >
+            <span>{screenRec ? '⏹ עצור וידאו' : '🎬 הקלט מסך'}</span>
+          </button>
+          <button
+            className="title-btn"
+            onClick={() => setRustStudioOpen(true)}
+            title="מכונת תופים, אימון שמיעה וייצוא WAV"
+          >
+            <span>🥁 תופים ואימון</span>
+          </button>
+          <button
             className={`title-btn ${updateState.hasUpdate ? 'has-update' : ''}`}
             onClick={() => {
               setUpdatesOpen(true)
@@ -1723,6 +1772,135 @@ function saveArcadeBest(songName: string, score: number): { map: Record<string, 
             </section>
 
             <section>
+              <h3>🎛️ מנוע Rust ואפקטים מתקדמים</h3>
+              <div className="row">
+                <span>עוצמה ראשית ({Math.round(masterVol * 100)}%)</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={3}
+                  step={0.05}
+                  value={masterVol}
+                  onChange={(e) => {
+                    const v = Number(e.target.value)
+                    setMasterVol(v)
+                    rustSend({ type: 'set_pro_fx', masterVol: v, ...proFx })
+                  }}
+                />
+              </div>
+              <div className="row">
+                <span>חום / דיסטורשן (Drive)</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={proFx.drive}
+                  onChange={(e) => {
+                    const n = { ...proFx, drive: Number(e.target.value) }
+                    setProFx(n)
+                    rustSend({ type: 'set_pro_fx', masterVol, ...n })
+                  }}
+                />
+              </div>
+              <div className="row">
+                <span>קורוס (Chorus)</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={proFx.chorus}
+                  onChange={(e) => {
+                    const n = { ...proFx, chorus: Number(e.target.value) }
+                    setProFx(n)
+                    rustSend({ type: 'set_pro_fx', masterVol, ...n })
+                  }}
+                />
+              </div>
+              <div className="row">
+                <span>פייזר (Phaser)</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={proFx.phaser}
+                  onChange={(e) => {
+                    const n = { ...proFx, phaser: Number(e.target.value) }
+                    setProFx(n)
+                    rustSend({ type: 'set_pro_fx', masterVol, ...n })
+                  }}
+                />
+              </div>
+              <div className="row">
+                <span>Pitch Bend ({proFx.pitchBend.toFixed(1)})</span>
+                <input
+                  type="range"
+                  min={-2}
+                  max={2}
+                  step={0.1}
+                  value={proFx.pitchBend}
+                  onChange={(e) => {
+                    const n = { ...proFx, pitchBend: Number(e.target.value) }
+                    setProFx(n)
+                    rustSend({ type: 'set_pro_fx', masterVol, ...n })
+                  }}
+                />
+              </div>
+              <div className="row">
+                <span>פיצול מקלדת (Split)</span>
+                <div className="seg">
+                  <button
+                    className={splitCfg.enabled ? 'on' : ''}
+                    onClick={() => {
+                      const n = { ...splitCfg, enabled: true }
+                      setSplitCfg(n)
+                      rustSend({ type: 'set_split', ...n })
+                    }}
+                  >
+                    פעיל
+                  </button>
+                  <button
+                    className={!splitCfg.enabled ? 'on' : ''}
+                    onClick={() => {
+                      const n = { ...splitCfg, enabled: false }
+                      setSplitCfg(n)
+                      rustSend({ type: 'set_split', ...n })
+                    }}
+                  >
+                    כבוי
+                  </button>
+                </div>
+              </div>
+              {splitCfg.enabled && (
+                <div className="row">
+                  <span>כלי ליד שמאל</span>
+                  <select
+                    value={splitCfg.left}
+                    onChange={(e) => {
+                      const n = { ...splitCfg, left: e.target.value as InstrumentId }
+                      setSplitCfg(n)
+                      rustSend({ type: 'set_split', ...n })
+                    }}
+                  >
+                    {INSTRUMENTS.map((ins) => (
+                      <option key={ins.id} value={ins.id}>
+                        {ins.emoji} {ins.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div className="row">
+                <span>SoundFont (.sf2)</span>
+                <button className="btn" onClick={() => rustSend({ type: 'load_sf2' })}>
+                  {sf2Name ? `📦 ${sf2Name}` : '📦 טען קובץ SF2'}
+                </button>
+              </div>
+            </section>
+
+            <section>
               <h3><Icon name="update" /> עדכונים וגרסה (GitHub Releases)</h3>
               <div className="update-drawer-card">
                 <div className="row" style={{ marginBottom: 8 }}>
@@ -1885,6 +2063,134 @@ function saveArcadeBest(songName: string, score: number): { map: Record<string, 
                 }}
               >
                 שוב
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {rustStudioOpen && (
+        <div className="modal-wrap" onClick={() => setRustStudioOpen(false)}>
+          <div className="modal" style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
+            <h2>🥁 תופים, אימון שמיעה והקלטת WAV</h2>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8, margin: '12px 0' }}>
+              {[
+                ['Kick', 'בייס'],
+                ['Snare', 'סנר'],
+                ['HatClosed', 'היי-הט סגור'],
+                ['HatOpen', 'היי-הט פתוח'],
+                ['Clap', 'כף'],
+                ['TomLow', 'טום נמוך'],
+                ['TomMid', 'טום אמצעי'],
+                ['TomHigh', 'טום גבוה'],
+                ['Rim', 'רים'],
+                ['Crash', 'Crash'],
+                ['Ride', 'Ride'],
+                ['Cowbell', 'פעמון'],
+                ['Shaker', 'שייקר'],
+                ['Conga', 'קונגה'],
+                ['Clave', 'קלאווה'],
+                ['SubDrop', 'סאב דרופ']
+              ].map(([pad, lbl]) => (
+                <button
+                  key={pad}
+                  className="btn"
+                  style={{ justifyContent: 'center', padding: '10px 6px' }}
+                  onPointerDown={() => rustSend({ type: 'trigger_drum', pad })}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+
+            <div style={{ borderTop: '1px solid rgba(255,255,255,0.1)', paddingTop: 12, marginTop: 12 }}>
+              <h3 style={{ margin: '0 0 8px', fontSize: 15 }}>🎧 אימון שמיעה ({earScore.ok}/{earScore.total})</h3>
+              <div style={{ display: 'flex', gap: 8, marginBottom: 8, flexWrap: 'wrap' }}>
+                <button
+                  className={`btn ${earKind === 'interval' ? 'primary' : ''}`}
+                  onClick={() => {
+                    setEarKind('interval')
+                    const root = 55 + Math.floor(Math.random() * 12)
+                    const ivs = [3, 4, 5, 7, 12]
+                    const idx = Math.floor(Math.random() * ivs.length)
+                    const notes = [root, root + ivs[idx]]
+                    setEarQ({ notes, options: ['טרצה קטנה', 'טרצה גדולה', 'קוורטה', 'קווינטה', 'אוקטבה'], correct: idx })
+                    notes.forEach((m) => {
+                      engine.noteOn(m, 0.78)
+                      setTimeout(() => engine.noteOff(m), 500)
+                    })
+                  }}
+                >
+                  מרווחים
+                </button>
+                <button
+                  className={`btn ${earKind === 'chord' ? 'primary' : ''}`}
+                  onClick={() => {
+                    setEarKind('chord')
+                    const root = 55 + Math.floor(Math.random() * 12)
+                    const chs = [
+                      [0, 4, 7],
+                      [0, 3, 7],
+                      [0, 3, 6],
+                      [0, 4, 8],
+                      [0, 4, 7, 10]
+                    ]
+                    const idx = Math.floor(Math.random() * chs.length)
+                    const notes = chs[idx].map((iv) => root + iv)
+                    setEarQ({ notes, options: ['מז׳ור', 'מינור', 'מוקטן', 'מוגדל', 'דומיננט 7'], correct: idx })
+                    notes.forEach((m) => {
+                      engine.noteOn(m, 0.75)
+                      setTimeout(() => engine.noteOff(m), 650)
+                    })
+                  }}
+                >
+                  אקורדים
+                </button>
+                <button
+                  className="btn"
+                  onClick={() =>
+                    earQ.notes.forEach((m) => {
+                      engine.noteOn(m, 0.78)
+                      setTimeout(() => engine.noteOff(m), 550)
+                    })
+                  }
+                >
+                  🔊 השמע שוב
+                </button>
+              </div>
+              <p className="dim" style={{ margin: '4px 0 8px' }}>{earScore.msg}</p>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {earQ.options.map((opt, idx) => (
+                  <button
+                    key={opt}
+                    className="btn"
+                    onClick={() => {
+                      const ok = idx === earQ.correct
+                      setEarScore((s) => ({
+                        ok: s.ok + (ok ? 1 : 0),
+                        total: s.total + 1,
+                        msg: ok ? 'נכון מאוד! ✨' : `לא מדויק — התשובה: ${earQ.options[earQ.correct]}`
+                      }))
+                    }}
+                  >
+                    {opt}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ borderTop: '1px solid rgba(255,255,255,0.1)', paddingTop: 12, marginTop: 12, display: 'flex', gap: 8 }}>
+              <button
+                className={`btn ${wavRec ? 'primary' : ''}`}
+                onClick={() => rustSend({ type: 'toggle_wav_record' })}
+              >
+                {wavRec ? '⏹ עצור הקלטת WAV' : '🎙 הקלט אודיו (WAV)'}
+              </button>
+              <button className="btn" onClick={() => rustSend({ type: 'export_wav' })}>
+                💿 ייצא קובץ WAV
+              </button>
+              <button className="btn" style={{ marginRight: 'auto' }} onClick={() => setRustStudioOpen(false)}>
+                סגירה
               </button>
             </div>
           </div>
