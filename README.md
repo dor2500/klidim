@@ -195,3 +195,7 @@ npm run dist     # בניית קובץ התקנה וגרסה ניידת לתיק
 קוד המקור ברישיון [MIT](LICENSE). דגימות הפסנתר ברישיון CC BY 3.0 כמפורט למעלה.
 
 </div>
+
+## תנאי שימוש ופרטיות | Terms and Privacy
+
+[תנאי שימוש | Terms of Use](TERMS.md) · [מדיניות פרטיות | Privacy Policy](PRIVACY.md)
