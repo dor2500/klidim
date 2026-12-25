@@ -36,9 +36,11 @@ import { AI_STYLES, composeAiSong, generateAiReply, type AiLevel, type AiStyle }
 import { HarmonicWheel } from './HarmonicWheel'
 import { pickAudioFile, songFromAudio } from './audioToMidi'
 
-const APP_VERSION = '2.0.3'
+const APP_VERSION = '2.1.0'
 
 type DesktopApi = {
+  takeRequest?: () => Promise<{ name: string; data: Uint8Array } | { song: string } | { stop: true } | { failed: true } | null>
+  onRequest?: (cb: () => void) => () => void
   isPortable?: boolean
   getScreenSource?: () => Promise<string | null>
   saveMedia?: (defaultName: string, ext: string, data: Uint8Array) => Promise<string | null>
@@ -718,6 +720,28 @@ function saveArcadeBest(songName: string, score: number): { map: Record<string, 
       say(e instanceof Error ? e.message : 'לא הצלחתי להמיר את קובץ האודיו')
     }
   }
+  // a song that another program asked for, such as the DEUS voice agent
+  const playRequest = async (): Promise<void> => {
+    const r = await desktopApi()?.takeRequest?.()
+    if (!r) return
+    if ('stop' in r) return stopSong()
+    try {
+      const s = 'song' in r ? BUILTIN.find((b) => b.id === r.song)?.make() : 'name' in r ? songFromMidi(r.name, r.data) : null
+      if (!s) return say('לא הצלחתי לפתוח את השיר')
+      loadSong(s)
+      engine.play()
+      setPlaying(engine.playing)
+    } catch {
+      say('לא הצלחתי לקרוא את הקובץ')
+    }
+  }
+  const latestRequest = useRef(playRequest)
+  latestRequest.current = playRequest
+  useEffect(() => {
+    if (status !== 'ready') return
+    void latestRequest.current()
+    return desktopApi()?.onRequest?.(() => void latestRequest.current())
+  }, [status])
   const toggleTrack = (i: number): void => {
     if (engine.muted.has(i)) engine.muted.delete(i)
     else engine.muted.add(i)

@@ -1,8 +1,8 @@
 import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, net, protocol, session, shell } from 'electron'
-import { basename, join, normalize, sep } from 'node:path'
+import { basename, join, normalize, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createWriteStream } from 'node:fs'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, stat, writeFile } from 'node:fs/promises'
 
 // The renderer is served from app://piano/ so that fetch() can load the piano samples.
 protocol.registerSchemesAsPrivileged([
@@ -11,6 +11,39 @@ protocol.registerSchemesAsPrivileged([
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
 
 const BG = '#0b0c10'
+const MAX_MIDI_BYTES = 5_000_000
+
+// ---------- requests from other programs ----------
+// Klidim.exe song.mid          open the file and play it
+// Klidim.exe --play=hatikvah   play a built-in song
+// Klidim.exe --stop            stop the song
+// A second launch hands its request to the window that is already open.
+type Request = { file: string } | { song: string } | { stop: true }
+let waiting: Request | null = null
+
+function requestFrom(argv: string[], folder: string): Request | null {
+  for (const arg of argv.slice(1)) {
+    if (arg === '--stop') return { stop: true }
+    if (arg.startsWith('--play=')) return { song: arg.slice('--play='.length) }
+    if (!arg.startsWith('-') && /\.midi?$/i.test(arg)) return { file: resolve(folder, arg) }
+  }
+  return null
+}
+
+if (app.requestSingleInstanceLock()) waiting = requestFrom(process.argv, process.cwd())
+else app.exit()
+
+app.on('second-instance', (_e, argv, folder) => {
+  const request = requestFrom(argv, folder)
+  const win = BrowserWindow.getAllWindows()[0]
+  if (request) waiting = request
+  if (!win) return
+  if (!request || !('stop' in request)) {
+    if (win.isMinimized()) win.restore()
+    win.focus()
+  }
+  if (request) win.webContents.send('request')
+})
 
 function createWindow(): void {
   const win = new BrowserWindow({
@@ -26,6 +59,8 @@ function createWindow(): void {
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
+      // A song keeps its beat while another window covers this one.
+      backgroundThrottling: false,
       sandbox: false
     }
   })
@@ -63,6 +98,18 @@ app.whenReady().then(() => {
     if (r.canceled || !r.filePaths[0]) return null
     const data = await readFile(r.filePaths[0])
     return { name: basename(r.filePaths[0]), data: new Uint8Array(data) }
+  })
+
+  ipcMain.handle('take-request', async () => {
+    const request = waiting
+    waiting = null
+    if (!request || !('file' in request)) return request
+    try {
+      if ((await stat(request.file)).size > MAX_MIDI_BYTES) return { failed: true }
+      return { name: basename(request.file), data: new Uint8Array(await readFile(request.file)) }
+    } catch {
+      return { failed: true }
+    }
   })
 
   ipcMain.handle('save-midi', async (e, name: string, data: Uint8Array) => {
